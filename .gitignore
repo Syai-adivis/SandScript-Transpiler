@@ -1,0 +1,11 @@
+build-qt/
+*.exe
+*.obj
+*.o
+*.vsix
+**/.vscode/
+old_v/
+*.tmp
+*.log
+build/
+build-qt-mingw/
