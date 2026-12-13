@@ -298,8 +298,8 @@ inline DictValue::DictValue(Dict v)
     : RuntimeValueBase(RtKind::DICT), value(std::move(v)) {}
 inline FuncValue::FuncValue(FuncT v, bool worker)
     : RuntimeValueBase(RtKind::FUNCTION), value(std::move(v)), is_worker(worker) {}
-inline NilValue::NilValue()
-    : RuntimeValueBase(RtKind::NIL) {}
+inline NullValue::NullValue()
+    : RuntimeValueBase(RtKind::NULL_VALUE) {}
 inline ClassMetaValue::ClassMetaValue(std::shared_ptr<ClassMeta> v)
     : RuntimeValueBase(RtKind::CLASS_META), value(std::move(v)) {}
 
@@ -321,7 +321,7 @@ inline std::string ObjectValue::to_string() const
 
 // RuntimeVal 构造
 inline RuntimeVal::RuntimeVal()
-    : ptr(std::make_unique<NilValue>()) {}
+    : ptr(std::make_unique<NullValue>()) {}
 inline RuntimeVal::RuntimeVal(std::unique_ptr<RuntimeValueBase> basePtr)
     : ptr(std::move(basePtr)) {}
 inline RuntimeVal::RuntimeVal(BigDecimal n)
@@ -496,13 +496,13 @@ inline std::unique_ptr<RuntimeValueBase> FuncValue::clone() const
 {
     return std::make_unique<FuncValue>(value, is_worker);
 }
-inline std::string NilValue::to_string() const
+inline std::string NullValue::to_string() const
 {
-    return "<null>";
+    return "null";
 }
-inline std::unique_ptr<RuntimeValueBase> NilValue::clone() const
+inline std::unique_ptr<RuntimeValueBase> NullValue::clone() const
 {
-    return std::make_unique<NilValue>();
+    return std::make_unique<NullValue>();
 }
 inline std::string ClassMetaValue::to_string() const
 {
@@ -563,7 +563,7 @@ inline bool operator==(const RuntimeVal &a, const RuntimeVal &b)
         return a.as_func()->value.second == b.as_func()->value.second;
     case RtKind::TASK:
         return a.as_task()->value.get() == b.as_task()->value.get();
-    case RtKind::NIL:
+    case RtKind::NULL_VALUE:
         return true;
     case RtKind::CLASS_META:
         return a.as_classmeta()->value.get() == b.as_classmeta()->value.get();
@@ -638,7 +638,7 @@ inline bool operator<(const RuntimeVal &a, const RuntimeVal &b)
         return a.as_func()->value.second < b.as_func()->value.second;
     case RtKind::TASK:
         return std::less<const WorkerTaskState *>{}(a.as_task()->value.get(), b.as_task()->value.get());
-    case RtKind::NIL:
+    case RtKind::NULL_VALUE:
         return false;
     case RtKind::CLASS_META:
         return a.as_classmeta()->value.get() < b.as_classmeta()->value.get();

@@ -151,7 +151,14 @@ std::unique_ptr<ASTNode> Parser::parse_stmt()
         next_tok();
         auto n = std::make_unique<ASTNode>(ASTNode::RETURN);
         n->line = ln;
-        n->children.push_back(parse_expr());
+        if (tok.type == SEMI || tok.type == RBRACE || tok.type == T_END || tok.line > ln)
+        {
+            auto nullValue = std::make_unique<ASTNode>(ASTNode::LIT_NULL);
+            nullValue->line = ln;
+            n->children.push_back(std::move(nullValue));
+        }
+        else
+            n->children.push_back(parse_expr());
         expect(SEMI);
         return n;
     }
@@ -199,6 +206,25 @@ std::unique_ptr<ASTNode> Parser::parse_stmt()
         std::string name = tok.val;
         size_t l = tok.line;
         next_tok();
+        if (tok.type == COLON)
+        {
+            next_tok();
+            if (tok.type != IDENT)
+                throw std::runtime_error("line " + std::to_string(tok.line) +
+                                         ": expected a type name after ':'");
+            const std::string declaredType = tok.val;
+            next_tok();
+            if (!expect(ASSIGN))
+                throw std::runtime_error("line " + std::to_string(l) +
+                                         ": typed variable declaration requires '='");
+            auto node = std::make_unique<ASTNode>(ASTNode::ASSIGN);
+            node->val = name;
+            node->val2 = declaredType;
+            node->line = l;
+            node->children.push_back(parse_expr());
+            expect(SEMI);
+            return node;
+        }
         if (tok.type == PLUS_PLUS || tok.type == MINUS_MINUS)
         {
             SandTokenType op = tok.type;
@@ -887,6 +913,15 @@ std::unique_ptr<ASTNode> Parser::parse_func(bool is_worker)
         varNode->val = pname;
         pd->children.push_back(std::move(varNode));
 
+        if (tok.type == COLON)
+        {
+            next_tok();
+            if (tok.type != IDENT)
+                throw std::runtime_error("line " + std::to_string(tok.line) +
+                                         ": expected a parameter type");
+            pd->val2 = tok.val;
+            next_tok();
+        }
         if (tok.type == ASSIGN)
         {
             next_tok();
@@ -898,10 +933,22 @@ std::unique_ptr<ASTNode> Parser::parse_func(bool is_worker)
             next_tok();
     }
     expect(RPAREN);
+    std::string returnType;
+    if (tok.type == COLON)
+    {
+        next_tok();
+        if (tok.type != IDENT)
+            throw std::runtime_error("line " + std::to_string(tok.line) +
+                                     ": expected a function return type");
+        returnType = tok.val;
+        next_tok();
+    }
     auto body = parse_block();
     auto node = std::make_unique<ASTNode>(ASTNode::FUNC_DEF);
     node->val = name;
-    node->val2 = is_worker ? "worker" : "";
+    node->val2 = returnType;
+    if (is_worker)
+        node->val2 = returnType.empty() ? "worker" : "worker:" + returnType;
     node->line = ln;
     for (auto &pn : paramNodes)
     {
@@ -995,7 +1042,8 @@ std::unique_ptr<ASTNode> Parser::parse_compare()
     for (;;)
     {
         SandTokenType op = tok.type;
-        if (op != EQ && op != NEQ && op != LT && op != GT && op != LE && op != GE)
+        if (op != EQ && op != NEQ && op != LT && op != GT && op != LE && op != GE &&
+            op != MATCH_ARROW)
             break;
         std::string opstr = tok.val;
         next_tok();
@@ -1046,7 +1094,6 @@ std::unique_ptr<ASTNode> Parser::parse_unary()
 {
     if (tok.type == MINUS || tok.type == BANG)
     {
-        SandTokenType op = tok.type;
         size_t ln = tok.line;
         std::string opstr = tok.val;
         next_tok();
@@ -1056,7 +1103,23 @@ std::unique_ptr<ASTNode> Parser::parse_unary()
         n->children.push_back(parse_unary());
         return n;
     }
-    return parse_primary();
+    return parse_power();
+}
+std::unique_ptr<ASTNode> Parser::parse_power()
+{
+    auto lhs = parse_primary();
+    if (tok.type == POWER)
+    {
+        const size_t ln = tok.line;
+        next_tok();
+        auto node = std::make_unique<ASTNode>(ASTNode::BINARY);
+        node->val = "^";
+        node->line = ln;
+        node->children.push_back(std::move(lhs));
+        node->children.push_back(parse_unary());
+        return node;
+    }
+    return lhs;
 }
 std::unique_ptr<ASTNode> Parser::parse_primary()
 {
@@ -1077,6 +1140,21 @@ std::unique_ptr<ASTNode> Parser::parse_primary()
         next_tok();
         auto n = std::make_unique<ASTNode>(ASTNode::LIT_STR);
         n->literal = RuntimeVal(std::string(t.val));
+        n->line = ln;
+        return n;
+    }
+    case REGEX:
+    {
+        next_tok();
+        auto n = std::make_unique<ASTNode>(ASTNode::LIT_REGEX);
+        n->val = t.val;
+        n->line = ln;
+        return n;
+    }
+    case T_NULL:
+    {
+        next_tok();
+        auto n = std::make_unique<ASTNode>(ASTNode::LIT_NULL);
         n->line = ln;
         return n;
     }

@@ -12,7 +12,7 @@ enum SandTokenType
     LPAREN, RPAREN, LBRACK, RBRACK, LBRACE, RBRACE, COMMA, COLON, SEMI,
     T_SUPER, DOTDOTDOT, T_LAMBDA, T_SWITCH, T_CASE, T_DEFAULT, T_NAMESPACE,
     CONNECT, DISCONNECT, T_EMIT, DOT, T_WIDGET, T_SLOT, T_WORKER, T_EXPORT,
-    T_DECLARE, T_FORWARD
+    T_DECLARE, T_FORWARD, REGEX, T_NULL, POWER, MATCH_ARROW
 };
 // ===================== ASTNode =====================
 class ASTNode
@@ -26,6 +26,8 @@ public:
         BINARY,
         LIT_NUM,
         LIT_STR,
+        LIT_REGEX,
+        LIT_NULL,
         VAR,
         IF,
         WHILE,
@@ -130,6 +132,55 @@ struct Lexer
                 consume();
                 if (esc == 'n')
                     out += '\n';
+                else if (esc == 'r')
+                    out += '\r';
+                else if (esc == 't')
+                    out += '\t';
+                else if (esc == 'a')
+                    out += '\a';
+                else if (esc == 'u' && peek() == '<')
+                {
+                    consume();
+                    std::string hex;
+                    while (peek() != '>' && peek() != 0)
+                        hex += consume();
+                    if (peek() != '>' || hex.empty())
+                        throw std::runtime_error("invalid Unicode escape; expected \\u<hex>");
+                    consume();
+                    unsigned long codepoint = 0;
+                    try
+                    {
+                        size_t parsed = 0;
+                        codepoint = std::stoul(hex, &parsed, 16);
+                        if (parsed != hex.size() || codepoint > 0x10FFFF ||
+                            (codepoint >= 0xD800 && codepoint <= 0xDFFF))
+                            throw std::runtime_error("invalid Unicode code point");
+                    }
+                    catch (const std::exception &)
+                    {
+                        throw std::runtime_error("invalid Unicode escape \\u<" + hex + ">");
+                    }
+                    if (codepoint <= 0x7F)
+                        out += static_cast<char>(codepoint);
+                    else if (codepoint <= 0x7FF)
+                    {
+                        out += static_cast<char>(0xC0 | (codepoint >> 6));
+                        out += static_cast<char>(0x80 | (codepoint & 0x3F));
+                    }
+                    else if (codepoint <= 0xFFFF)
+                    {
+                        out += static_cast<char>(0xE0 | (codepoint >> 12));
+                        out += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+                        out += static_cast<char>(0x80 | (codepoint & 0x3F));
+                    }
+                    else
+                    {
+                        out += static_cast<char>(0xF0 | (codepoint >> 18));
+                        out += static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));
+                        out += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+                        out += static_cast<char>(0x80 | (codepoint & 0x3F));
+                    }
+                }
                 else if (esc == '\\')
                     out += '\\';
                 else if (esc == '"')
@@ -232,6 +283,8 @@ struct Lexer
             t = T_DECLARE;
         else if (word == "forward")
             t = T_FORWARD;
+        else if (word == "null")
+            t = T_NULL;
         else if (word == "true")
             return Token{NUM, "1", start, ln};
         else if (word == "false")
@@ -267,6 +320,17 @@ struct Lexer
             return read_num();
         if (c == '"')
             return read_str();
+        if (c == '@')
+        {
+            consume();
+            std::string pattern;
+            while (peek() != '@' && peek() != 0)
+                pattern += consume();
+            if (peek() != '@')
+                throw std::runtime_error("unterminated regex literal");
+            consume();
+            return Token{REGEX, pattern, idx, ln};
+        }
         if (c == '.')
         {
             if (idx + 2 < src.size() && src[idx + 1] == '.' && src[idx + 2] == '.')
@@ -342,6 +406,11 @@ struct Lexer
         if (c == '-')
         {
             consume();
+            if (peek() == '>')
+            {
+                consume();
+                return Token{MATCH_ARROW, "->", idx - 2, ln};
+            }
             if (peek() == '-')
             {
                 consume();
@@ -363,6 +432,11 @@ struct Lexer
                 return Token{STAR_EQ, "*=", idx - 2, ln};
             }
             return Token{STAR, "*", idx - 1, ln};
+        }
+        if (c == '^')
+        {
+            consume();
+            return Token{POWER, "^", idx - 1, ln};
         }
         if (c == '/')
         {
@@ -528,6 +602,7 @@ struct Parser
     std::unique_ptr<ASTNode> parse_compare();
     std::unique_ptr<ASTNode> parse_add();
     std::unique_ptr<ASTNode> parse_mul();
+    std::unique_ptr<ASTNode> parse_power();
     std::unique_ptr<ASTNode> parse_unary();
     std::unique_ptr<ASTNode> parse_primary();
     std::unique_ptr<ASTNode> parse_call_or_index(const std::string &name, size_t ln);

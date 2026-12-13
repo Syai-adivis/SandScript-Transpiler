@@ -55,6 +55,7 @@ public:
             throw std::runtime_error("expected a SandScript program");
         expandImports(program, inputPath, executablePath, {});
         collectFunctions(program);
+        validateTypes(program);
         const bool hasWidgets = containsWidgets(program);
         std::ostringstream out;
         out << runtimeSource();
@@ -68,14 +69,21 @@ public:
             << "    SandEnv env;\n"
             << "    env.setLocal(\"__args\", app.arguments().mid(1));\n";
         emitStatements(out, program, "env", 1, true);
-        out << (hasWidgets ? "    return app.exec();\n}\n" : "    return 0;\n}\n");
+        out <<"to_this:\n"<< (hasWidgets ? "    return app.exec();\n}\n" : "    return 0;\n}\n");
         return out.str();
     }
 
 private:
+    struct FunctionType
+    {
+        std::vector<std::string> parameters;
+        std::string result;
+    };
     std::vector<std::pair<ASTNode *, size_t>> functions;
     std::unordered_map<ASTNode *, size_t> functionIds;
     std::unordered_map<std::string, ASTNode *> widgetClasses;
+    std::unordered_map<std::string, FunctionType> functionTypes;
+    std::unordered_map<std::string, std::string> globalTypes;
     size_t nextTemporary = 0;
 
     static std::string declaredName(const ASTNode *node)
@@ -205,6 +213,276 @@ private:
             collectFunctions(child.get());
     }
 
+    static void validateTypeName(const std::string &type, const ASTNode *node)
+    {
+        if (type != "number" && type != "string" && type != "regex" &&
+            type != "unit" && type != "dyna")
+            throw std::runtime_error("line " + std::to_string(node ? node->line : 0) +
+                                     ": unknown type '" + type + "'");
+    }
+
+    static std::string inferredType(
+        ASTNode *node, const std::unordered_map<std::string, std::string> &variables,
+        const std::unordered_map<std::string, FunctionType> &functionTypes)
+    {
+        if (!node)
+            return {};
+        switch (node->kind)
+        {
+        case ASTNode::LIT_NUM:
+            return "number";
+        case ASTNode::LIT_STR:
+            return "string";
+        case ASTNode::LIT_REGEX:
+            return "regex";
+        case ASTNode::LIT_NULL:
+            return "unit";
+        case ASTNode::VAR:
+        {
+            const auto found = variables.find(node->val);
+            return found == variables.end() || found->second == "dyna" ? "" : found->second;
+        }
+        case ASTNode::BINARY:
+            if (node->val == "->")
+                return "number";
+            if (node->val == "==" || node->val == "!=" || node->val == "<" ||
+                node->val == ">" || node->val == "<=" || node->val == ">=" ||
+                node->val == "&&" || node->val == "and" || node->val == "||" ||
+                node->val == "or")
+                return "number";
+            {
+                const std::string left =
+                    inferredType(node->children[0].get(), variables, functionTypes);
+                const std::string right =
+                    inferredType(node->children[1].get(), variables, functionTypes);
+                if (left.empty() || right.empty())
+                    return {};
+                if (node->val == "+" && left == "string" && right == "string")
+                    return "string";
+                if ((node->val == "+" || node->val == "-" || node->val == "*" ||
+                     node->val == "/" || node->val == "^") &&
+                    left == "number" && right == "number")
+                    return "number";
+                return {};
+            }
+        case ASTNode::UNARY:
+            if (node->val == "!" || node->val == "not")
+                return "number";
+            return inferredType(node->children[0].get(), variables, functionTypes);
+        case ASTNode::CALL:
+        {
+            const auto function = functionTypes.find(node->val);
+            if (function != functionTypes.end())
+                return function->second.result;
+            if (node->val == "input" || node->val == "string" || node->val == "conc")
+                return "string";
+            if (node->val == "output" || node->val == "outputLine" || node->val == "sleep")
+                return "unit";
+            if (node->val == "number" || node->val == "len" || node->val == "sqrt" ||
+                node->val == "cbrt" || node->val == "abs" || node->val == "pow" ||
+                node->val == "pi" || node->val == "time" || node->val == "time_ms")
+                return "number";
+            break;
+        }
+        default:
+            break;
+        }
+        return {};
+    }
+
+    void validateExpression(ASTNode *node,
+                            const std::unordered_map<std::string, std::string> &variables)
+    {
+        if (!node)
+            return;
+        if (node->kind == ASTNode::BINARY && node->val == "->")
+        {
+            const std::string left = inferredType(node->children[0].get(), variables, functionTypes);
+            const std::string right = inferredType(node->children[1].get(), variables, functionTypes);
+            if ((!left.empty() && left != "string") || (!right.empty() && right != "regex"))
+                throw std::runtime_error("line " + std::to_string(node->line) +
+                                         ": regex matching requires string -> regex");
+        }
+        if (node->kind == ASTNode::BINARY &&
+            (node->val == "+" || node->val == "-" || node->val == "*" ||
+             node->val == "/" || node->val == "^"))
+        {
+            const std::string left = inferredType(node->children[0].get(), variables, functionTypes);
+            const std::string right = inferredType(node->children[1].get(), variables, functionTypes);
+            if (!left.empty() && !right.empty() &&
+                !((node->val == "+" && left == "string" && right == "string") ||
+                  (left == "number" && right == "number")))
+                throw std::runtime_error("line " + std::to_string(node->line) +
+                                         ": operator '" + node->val +
+                                         "' does not support " + left + " and " + right);
+        }
+        if (node->kind == ASTNode::UNARY && node->val == "-")
+        {
+            const std::string operand =
+                inferredType(node->children[0].get(), variables, functionTypes);
+            if (!operand.empty() && operand != "number")
+                throw std::runtime_error("line " + std::to_string(node->line) +
+                                         ": unary '-' requires a number");
+        }
+        if (node->kind == ASTNode::CALL)
+        {
+            const auto function = functionTypes.find(node->val);
+            if (function != functionTypes.end())
+            {
+                for (size_t i = 0;
+                     i < node->children.size() && i < function->second.parameters.size(); ++i)
+                {
+                    const std::string &expected = function->second.parameters[i];
+                    const std::string actual =
+                        inferredType(node->children[i].get(), variables, functionTypes);
+                    if (!expected.empty() && expected != "dyna" && !actual.empty() &&
+                        actual != expected)
+                        throw std::runtime_error("line " + std::to_string(node->line) +
+                                                 ": argument " + std::to_string(i + 1) +
+                                                 " of '" + node->val + "' must be " + expected);
+                }
+            }
+        }
+        for (auto &child : node->children)
+            validateExpression(child.get(), variables);
+    }
+
+    void validateStatements(
+        ASTNode *block, std::unordered_map<std::string, std::string> &variables,
+        const std::string &returnType = {})
+    {
+        if (!block)
+            return;
+        for (auto &statement : block->children)
+        {
+            ASTNode *node = statement.get();
+            if (node->kind == ASTNode::ASSIGN && node->val != "_expr")
+            {
+                validateExpression(node->children[0].get(), variables);
+                const std::string expected = node->val2.empty()
+                    ? (variables.count(node->val) ? variables.at(node->val) : "")
+                    : node->val2;
+                if (!node->val2.empty())
+                    validateTypeName(node->val2, node);
+                const std::string actual =
+                    inferredType(node->children[0].get(), variables, functionTypes);
+                if (!expected.empty() && expected != "dyna" && !actual.empty() &&
+                    expected != actual)
+                    throw std::runtime_error("line " + std::to_string(node->line) +
+                                             ": variable '" + node->val + "' is " +
+                                             expected + " but assigned " + actual);
+                if (!node->val2.empty())
+                    variables[node->val] = node->val2;
+            }
+            else if (node->kind == ASTNode::RETURN && !returnType.empty())
+            {
+                validateExpression(node->children.empty() ? nullptr : node->children[0].get(),
+                                   variables);
+                const std::string actual = inferredType(
+                    node->children.empty() ? nullptr : node->children[0].get(),
+                    variables, functionTypes);
+                if (!actual.empty() && returnType != "dyna" && returnType != actual)
+                    throw std::runtime_error("line " + std::to_string(node->line) +
+                                             ": function returns " + actual +
+                                             " but declares " + returnType);
+            }
+            else
+            {
+                validateExpression(node, variables);
+            }
+            if (node->kind == ASTNode::IF || node->kind == ASTNode::WHILE ||
+                node->kind == ASTNode::FOR_IN)
+            {
+                for (size_t i = 1; i < node->children.size(); ++i)
+                {
+                    auto nestedTypes = variables;
+                    validateStatements(node->children[i].get(), nestedTypes, returnType);
+                }
+            }
+            else if (node->kind == ASTNode::SWITCH)
+            {
+                for (size_t i = 1; i < node->children.size(); ++i)
+                {
+                    auto nestedTypes = variables;
+                    validateStatements(node->children[i]->children.back().get(),
+                                       nestedTypes, returnType);
+                }
+            }
+        }
+    }
+
+    void validateTypes(ASTNode *program)
+    {
+        for (const auto &function : functions)
+        {
+            ASTNode *node = function.first;
+            FunctionType signature;
+            signature.result = node->val2.rfind("worker:", 0) == 0
+                ? node->val2.substr(7)
+                : (node->val2 == "worker" ? "" : node->val2);
+            if (!signature.result.empty())
+                validateTypeName(signature.result, node);
+            for (size_t i = 0; i + 1 < node->children.size(); ++i)
+            {
+                ASTNode *param = node->children[i].get();
+                if (!param->val2.empty())
+                    validateTypeName(param->val2, param);
+                signature.parameters.push_back(param->val2);
+            }
+            functionTypes[node->val] = std::move(signature);
+        }
+
+        for (const auto &statement : program->children)
+        {
+            ASTNode *node = statement.get();
+            if (node->kind == ASTNode::ASSIGN && node->val != "_expr" &&
+                !node->val2.empty())
+            {
+                validateTypeName(node->val2, node);
+                globalTypes[node->val] = node->val2;
+            }
+        }
+        for (const auto &function : functions)
+        {
+            ASTNode *node = function.first;
+            auto variables = globalTypes;
+            for (size_t i = 0; i + 1 < node->children.size(); ++i)
+            {
+                ASTNode *param = node->children[i].get();
+                if (param->children.empty())
+                    continue;
+                variables[param->children[0]->val] = param->val2;
+                if (param->children.size() > 1)
+                {
+                    validateExpression(param->children[1].get(), variables);
+                    const std::string actual = inferredType(
+                        param->children[1].get(), variables, functionTypes);
+                    if (!param->val2.empty() && param->val2 != "dyna" &&
+                        !actual.empty() && actual != param->val2)
+                        throw std::runtime_error("line " + std::to_string(param->line) +
+                                                 ": default value for parameter '" +
+                                                 param->children[0]->val + "' must be " +
+                                                 param->val2);
+                }
+            }
+        }
+        auto globals = globalTypes;
+        validateStatements(program, globals);
+        for (const auto &function : functions)
+        {
+            ASTNode *node = function.first;
+            auto variables = globalTypes;
+            for (size_t i = 0; i + 1 < node->children.size(); ++i)
+            {
+                ASTNode *param = node->children[i].get();
+                if (!param->children.empty())
+                    variables[param->children[0]->val] = param->val2;
+            }
+            const auto signature = functionTypes.at(node->val);
+            validateStatements(node->children.back().get(), variables, signature.result);
+        }
+    }
+
     static bool containsWidgets(const ASTNode *node)
     {
         if (!node)
@@ -266,6 +544,7 @@ private:
 #include <QVariantMap>
 #include <QThread>
         #include <QWidget>
+        #include <QRegularExpression>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -572,49 +851,265 @@ struct BigDecimal
 };
 Q_DECLARE_METATYPE(BigDecimal)
 
+static QString sand_string(const QVariant &value);
+static QVariant sand_decimal(const BigDecimal &value);
+
+static BigDecimal sand_abs_decimal(BigDecimal value)
+{
+    value.negative = false;
+    return value;
+}
+
+static BigDecimal sand_sqrt_decimal(const BigDecimal &value)
+{
+    if (value.negative)
+        throw std::runtime_error("sqrt() expects a non-negative number");
+    if (value.compare(BigDecimal("0")) == 0)
+        return BigDecimal("0");
+    const BigDecimal epsilon("0.000000000000000000000000000000000000000000000001");
+    BigDecimal estimate = value.compare(BigDecimal("1")) > 0 ? value : BigDecimal("1");
+    for (int i = 0; i < 256; ++i)
+    {
+        const BigDecimal next = (estimate + value / estimate) / BigDecimal("2");
+        if (sand_abs_decimal(next - estimate).compare(epsilon) <= 0)
+            return next;
+        estimate = next;
+    }
+    return estimate;
+}
+
+static BigDecimal sand_cbrt_decimal(const BigDecimal &value)
+{
+    if (value.compare(BigDecimal("0")) == 0)
+        return BigDecimal("0");
+    const bool negative = value.negative;
+    const BigDecimal magnitude = sand_abs_decimal(value);
+    BigDecimal estimate = magnitude.compare(BigDecimal("1")) > 0
+        ? magnitude : BigDecimal("1");
+    const BigDecimal epsilon("0.000000000000000000000000000000000000000000000001");
+    for (int i = 0; i < 256; ++i)
+    {
+        const BigDecimal next = (estimate * BigDecimal("2") +
+                                 magnitude / (estimate * estimate)) / BigDecimal("3");
+        if (sand_abs_decimal(next - estimate).compare(epsilon) <= 0)
+        {
+            BigDecimal result = next;
+            result.negative = negative;
+            return result;
+        }
+        estimate = next;
+    }
+    estimate.negative = negative;
+    return estimate;
+}
+
+static BigDecimal sand_ln_decimal(const BigDecimal &value)
+{
+    if (value.negative || value.compare(BigDecimal("0")) == 0)
+        throw std::runtime_error("fractional powers require a positive base");
+    BigDecimal normalized = value;
+    int scale = 0;
+    while (normalized.compare(BigDecimal("1.5")) > 0 && scale < 4096)
+    {
+        normalized = normalized / BigDecimal("2");
+        ++scale;
+    }
+    while (normalized.compare(BigDecimal("0.75")) < 0 && scale > -4096)
+    {
+        normalized = normalized * BigDecimal("2");
+        --scale;
+    }
+    if (scale == 4096 || scale == -4096)
+        throw std::runtime_error("power operand is outside supported range");
+    const BigDecimal z = (normalized - BigDecimal("1")) / (normalized + BigDecimal("1"));
+    const BigDecimal zSquared = z * z;
+    BigDecimal term = z;
+    BigDecimal sum = z;
+    const BigDecimal epsilon("0.000000000000000000000000000000000000000000000001");
+    for (long long denominator = 3; denominator < 10001; denominator += 2)
+    {
+        term = term * zSquared;
+        const BigDecimal addend = term / BigDecimal(denominator);
+        sum = sum + addend;
+        if (sand_abs_decimal(addend).compare(epsilon) <= 0)
+            break;
+    }
+    static const BigDecimal ln2(
+        "0.69314718055994530941723212145817656807550013436026");
+    return sum * BigDecimal("2") + ln2 * BigDecimal(static_cast<long long>(scale));
+}
+
+static BigDecimal sand_exp_decimal(const BigDecimal &value)
+{
+    BigDecimal reduced = value;
+    int squarings = 0;
+    while (sand_abs_decimal(reduced).compare(BigDecimal("1")) > 0 && squarings < 4096)
+    {
+        reduced = reduced / BigDecimal("2");
+        ++squarings;
+    }
+    if (squarings == 4096)
+        throw std::runtime_error("power exponent is outside supported range");
+    BigDecimal sum("1");
+    BigDecimal term("1");
+    const BigDecimal epsilon("0.000000000000000000000000000000000000000000000001");
+    for (long long i = 1; i < 10001; ++i)
+    {
+        term = (term * reduced) / BigDecimal(i);
+        sum = sum + term;
+        if (sand_abs_decimal(term).compare(epsilon) <= 0)
+            break;
+    }
+    for (int i = 0; i < squarings; ++i)
+        sum = sum * sum;
+    return sum;
+}
+
+static BigDecimal sand_power_decimal(const BigDecimal &base, const BigDecimal &exponent)
+{
+    if (exponent.fractional.empty())
+    {
+        const std::string magnitude = exponent.integer;
+        if (magnitude.size() > 6)
+            throw std::runtime_error("integer exponent is too large");
+        unsigned long long remaining = std::stoull(magnitude);
+        if (remaining > 1000000)
+            throw std::runtime_error("integer exponent is too large");
+        BigDecimal factor = base;
+        BigDecimal result("1");
+        while (remaining)
+        {
+            if (remaining & 1)
+                result = result * factor;
+            remaining >>= 1;
+            if (remaining)
+                factor = factor * factor;
+        }
+        if (exponent.negative)
+            return BigDecimal("1") / result;
+        return result;
+    }
+    if (base.negative)
+        throw std::runtime_error("fractional power of a negative number is not real");
+    if (base.compare(BigDecimal("0")) == 0)
+    {
+        if (exponent.negative)
+            throw std::runtime_error("zero cannot be raised to a negative power");
+        return BigDecimal("0");
+    }
+    return sand_exp_decimal(exponent * sand_ln_decimal(base));
+}
+
+static QVariant sand_regex_match(const QVariant &text, const QVariant &pattern)
+{
+    const QRegularExpression regex(sand_string(pattern));
+    if (!regex.isValid())
+        throw std::runtime_error(("invalid regex: " + regex.errorString()).toStdString());
+    return sand_decimal(BigDecimal(regex.match(sand_string(text)).hasMatch() ? 1 : 0));
+}
+
+struct SandDependencyObserver
+{
+    std::function<void()> update;
+};
+
 struct SandEnv
 {
     struct Frame
     {
         QMap<QString, QVariant> values;
+        QMap<QString, QVector<std::weak_ptr<SandDependencyObserver>>> observers;
         std::shared_ptr<Frame> parent;
         explicit Frame(std::shared_ptr<Frame> p = {}) : parent(std::move(p)) {}
     };
+    using Dependency = std::pair<std::weak_ptr<Frame>, QString>;
+    static thread_local QVector<Dependency> *activeDependencies;
     std::shared_ptr<Frame> frame;
 
     SandEnv() : frame(std::make_shared<Frame>()) {}
     explicit SandEnv(SandEnv *p)
         : frame(std::make_shared<Frame>(p ? p->frame : std::shared_ptr<Frame>{})) {}
+    static void recordDependency(const std::shared_ptr<Frame> &source, const QString &name)
+    {
+        if (!activeDependencies)
+            return;
+        for (const Dependency &dependency : *activeDependencies)
+        {
+            if (dependency.first.lock() == source && dependency.second == name)
+                return;
+        }
+        activeDependencies->push_back({source, name});
+    }
+    static void notifyDependents(const std::shared_ptr<Frame> &source, const QString &name)
+    {
+        auto found = source->observers.find(name);
+        if (found == source->observers.end())
+            return;
+        QVector<std::shared_ptr<SandDependencyObserver>> active;
+        QVector<std::weak_ptr<SandDependencyObserver>> remaining;
+        for (const auto &observer : found.value())
+        {
+            if (auto current = observer.lock())
+            {
+                active.push_back(current);
+                remaining.push_back(current);
+            }
+        }
+        found.value() = std::move(remaining);
+        for (const auto &observer : active)
+            observer->update();
+    }
     bool contains(const QString &name) const
     {
         return frame->values.contains(name) || (frame->parent && SandEnv(frame->parent).contains(name));
     }
     QVariant get(const QString &name) const
     {
-        if (frame->values.contains(name))
-            return frame->values.value(name);
-        if (frame->parent)
-            return SandEnv(frame->parent).get(name);
+        for (auto current = frame; current; current = current->parent)
+        {
+            const auto value = current->values.constFind(name);
+            if (value != current->values.cend())
+            {
+                recordDependency(current, name);
+                return value.value();
+            }
+        }
+        recordDependency(frame, name);
         return {};
     }
     explicit SandEnv(std::shared_ptr<Frame> f) : frame(std::move(f)) {}
-    void setLocal(const QString &name, const QVariant &value) { frame->values.insert(name, value); }
+    void setLocal(const QString &name, const QVariant &value)
+    {
+        frame->values.insert(name, value);
+        notifyDependents(frame, name);
+    }
     void setGlobal(const QString &name, const QVariant &value)
     {
         std::shared_ptr<Frame> root = frame;
         while (root->parent)
             root = root->parent;
         root->values.insert(name, value);
+        notifyDependents(root, name);
     }
     void set(const QString &name, const QVariant &value)
     {
-        if (frame->values.contains(name))
-            frame->values.insert(name, value);
-        else if (frame->parent && SandEnv(frame->parent).contains(name))
-            SandEnv(frame->parent).set(name, value);
-        else
-            frame->values.insert(name, value);
+        auto target = frame;
+        while (target && !target->values.contains(name))
+            target = target->parent;
+        if (!target)
+            target = frame;
+        target->values.insert(name, value);
+        notifyDependents(target, name);
     }
+};
+thread_local QVector<SandEnv::Dependency> *SandEnv::activeDependencies = nullptr;
+
+struct SandDependencyCapture
+{
+    QVector<SandEnv::Dependency> dependencies;
+    QVector<SandEnv::Dependency> *previous = SandEnv::activeDependencies;
+    SandDependencyCapture() { SandEnv::activeDependencies = &dependencies; }
+    ~SandDependencyCapture() { SandEnv::activeDependencies = previous; }
 };
 
 struct SandCallable
@@ -674,7 +1169,7 @@ struct SandWidgetSlot
 static QString sand_string(const QVariant &value)
 {
     if (!value.isValid() || value.isNull())
-        return QString();
+        return QStringLiteral("null");
     if (value.metaType().id() == qMetaTypeId<BigDecimal>())
         return QString::fromStdString(value.value<BigDecimal>().to_string());
     if (value.metaType().id() == QMetaType::QString)
@@ -922,20 +1417,18 @@ static QVariant sand_builtin(const QString &name, const QVariantList &args, Sand
         if (args.size() != 1)
             throw std::runtime_error((name + "() expects one argument").toStdString());
         const BigDecimal argument = sand_numeric_value(args.at(0));
-        const double n = std::stod(argument.to_string());
         if (name == "sqrt")
-            return sand_from_double(std::sqrt(n));
+            return sand_decimal(sand_sqrt_decimal(argument));
         if (name == "abs")
             return sand_decimal(argument.negative ? BigDecimal("0") - argument : argument);
-        return sand_from_double(std::cbrt(n));
+        return sand_decimal(sand_cbrt_decimal(argument));
     }
     if (name == "pow")
     {
         if (args.size() != 2)
             throw std::runtime_error("pow() expects two arguments");
-        return sand_from_double(std::pow(
-            std::stod(sand_numeric_value(args.at(0)).to_string()),
-            std::stod(sand_numeric_value(args.at(1)).to_string())));
+        return sand_decimal(sand_power_decimal(
+            sand_numeric_value(args.at(0)), sand_numeric_value(args.at(1))));
     }
     if (name == "sleep")
     {
@@ -1134,12 +1627,28 @@ static QVariant sand_new(SandEnv &env, const QString &name, const QVariantList &
     return QVariant::fromValue(object);
 }
 
+struct SandReactiveBinding;
+
 struct SandWidgetRuntimeState
 {
     QMap<QString, QVector<SandWidgetSlot>> callbacks;
     QMap<QString, QVector<QMetaObject::Connection>> connections;
     QSet<QString> declaredSignals;
+    QVector<std::shared_ptr<SandReactiveBinding>> bindings;
 };
+
+struct SandReactiveBinding
+{
+    QPointer<QWidget> widget;
+    QString property;
+    std::function<QVariant()> evaluate;
+    std::shared_ptr<SandDependencyObserver> observer;
+};
+
+static void sand_set_widget_property(QWidget *widget, const QString &name,
+                                     const QVariant &value);
+static void sand_refresh_binding(const std::shared_ptr<SandReactiveBinding> &binding);
+
 static QHash<QWidget *, std::shared_ptr<SandWidgetRuntimeState>> &sand_widget_states()
 {
     static QHash<QWidget *, std::shared_ptr<SandWidgetRuntimeState>> states;
@@ -1150,9 +1659,54 @@ static SandWidgetRuntimeState &sand_widget_state(QWidget *widget)
     auto &states = sand_widget_states();
     auto &state = states[widget];
     if (!state)
+    {
         state = std::make_shared<SandWidgetRuntimeState>();
+        QObject::connect(widget, &QObject::destroyed,
+                         [widget](QObject *) { sand_widget_states().remove(widget); });
+    }
     return *state;
 }
+
+static void sand_refresh_binding(const std::shared_ptr<SandReactiveBinding> &binding)
+{
+    if (!binding->widget)
+        return;
+    QVector<SandEnv::Dependency> dependencies;
+    QVariant value;
+    {
+        SandDependencyCapture capture;
+        value = binding->evaluate();
+        dependencies = std::move(capture.dependencies);
+    }
+    auto observer = std::make_shared<SandDependencyObserver>();
+    const std::weak_ptr<SandReactiveBinding> weakBinding = binding;
+    observer->update = [weakBinding]
+    {
+        if (const auto current = weakBinding.lock())
+            sand_refresh_binding(current);
+    };
+    binding->observer = observer;
+    for (const SandEnv::Dependency &dependency : dependencies)
+    {
+        if (const auto source = dependency.first.lock())
+            source->observers[dependency.second].push_back(observer);
+    }
+    sand_set_widget_property(binding->widget.data(), binding->property, value);
+}
+
+static void sand_bind_widget_property(QWidget *widget, const QString &property,
+                                      std::function<QVariant()> evaluate)
+{
+    if (!widget)
+        throw std::runtime_error("cannot bind a property on a destroyed widget");
+    auto binding = std::make_shared<SandReactiveBinding>();
+    binding->widget = widget;
+    binding->property = property;
+    binding->evaluate = std::move(evaluate);
+    sand_widget_state(widget).bindings.push_back(binding);
+    sand_refresh_binding(binding);
+}
+
 static QWidget *sand_widget_from_value(const QVariant &value)
 {
     if (value.metaType().id() != qMetaTypeId<SandWidgetRef>())
@@ -1236,61 +1790,73 @@ static QVariant sand_to_qt_value(const QVariant &value)
     }
     return value;
 }
+static QString sand_widget_property_name(const QString &name)
+{
+    static const QStringList aliases = {
+        "Text", "Title", "Width", "Height", "X", "Y", "Visible", "Enabled",
+        "Value", "CurrentIndex", "PlaceholderText", "ReadOnly", "Checked",
+        "Minimum", "Maximum", "StyleSheet"};
+    for (const QString &alias : aliases)
+        if (name.compare(alias, Qt::CaseInsensitive) == 0)
+            return alias;
+    return name;
+}
 static void sand_set_widget_property(QWidget *widget, const QString &name, const QVariant &value)
 {
     if (!widget)
         throw std::runtime_error("cannot set a property on a destroyed widget");
+    const QString normalizedName = sand_widget_property_name(name);
     const QVariant qtValue = sand_to_qt_value(value);
-    if (name == "Width")
+    if (normalizedName == "Width")
     {
         widget->resize(static_cast<int>(sand_index_number(value)), widget->height());
         return;
     }
-    if (name == "Height")
+    if (normalizedName == "Height")
     {
         widget->resize(widget->width(), static_cast<int>(sand_index_number(value)));
         return;
     }
-    if (name == "X")
+    if (normalizedName == "X")
     {
         widget->move(static_cast<int>(sand_index_number(value)), widget->y());
         return;
     }
-    if (name == "Y")
+    if (normalizedName == "Y")
     {
         widget->move(widget->x(), static_cast<int>(sand_index_number(value)));
         return;
     }
-    if (name == "Visible")
+    if (normalizedName == "Visible")
     {
         widget->setVisible(sand_truth(value));
         return;
     }
-    if (name == "Enabled")
+    if (normalizedName == "Enabled")
     {
         widget->setEnabled(sand_truth(value));
         return;
     }
-    QString property = name;
-    if (name == "Text")
+    QString property = normalizedName;
+    if (normalizedName == "Text")
         property = "text";
-    else if (name == "Title")
+    else if (normalizedName == "Title")
         property = "windowTitle";
-    else if (name == "Value")
+    else if (normalizedName == "Value")
         property = "value";
-    else if (name == "CurrentIndex")
+    else if (normalizedName == "CurrentIndex")
         property = "currentIndex";
-    else if (name == "PlaceholderText")
+    else if (normalizedName == "PlaceholderText")
         property = "placeholderText";
-    else if (name == "ReadOnly")
+    else if (normalizedName == "ReadOnly")
         property = "readOnly";
-    else if (name == "Checked")
+    else if (normalizedName == "Checked")
         property = "checked";
-    else if (name == "Minimum")
+    else if (normalizedName == "Minimum")
         property = "minimum";
-    else if (name == "Maximum")
+    else if (normalizedName == "Maximum")
         property = "maximum";
-    else if (name == "StyleSheet")
+    else if (normalizedName == "StyleSheet")
         property = "styleSheet";
     if (!widget->setProperty(property.toUtf8().constData(), qtValue))
         throw std::runtime_error(("unknown Qt widget property '" + name + "'").toStdString());
@@ -1299,22 +1865,23 @@ static QVariant sand_get_widget_property(QWidget *widget, const QString &name)
 {
     if (!widget)
         throw std::runtime_error("cannot read a property from a destroyed widget");
-    QString property = name;
-    if (name == "Text")
+    const QString normalizedName = sand_widget_property_name(name);
+    QString property = normalizedName;
+    if (normalizedName == "Text")
         property = "text";
-    else if (name == "Title")
+    else if (normalizedName == "Title")
         property = "windowTitle";
-    else if (name == "Width")
+    else if (normalizedName == "Width")
         return sand_decimal(BigDecimal(widget->width()));
-    else if (name == "Height")
+    else if (normalizedName == "Height")
         return sand_decimal(BigDecimal(widget->height()));
-    else if (name == "X")
+    else if (normalizedName == "X")
         return sand_decimal(BigDecimal(widget->x()));
-    else if (name == "Y")
+    else if (normalizedName == "Y")
         return sand_decimal(BigDecimal(widget->y()));
-    else if (name == "Visible")
+    else if (normalizedName == "Visible")
         return sand_decimal(BigDecimal(widget->isVisible() ? 1 : 0));
-    else if (name == "Enabled")
+    else if (normalizedName == "Enabled")
         return sand_decimal(BigDecimal(widget->isEnabled() ? 1 : 0));
     QVariant value = widget->property(property.toUtf8().constData());
     if (!value.isValid())
@@ -1518,6 +2085,10 @@ static void sand_emit_widget_signal(QWidget *widget, const QString &signal,
         throw std::runtime_error(("unknown custom signal '" + signal + "'").toStdString());
     sand_dispatch_widget_signal(widget, signal, args);
 }
+
+void exit(){
+    QCoreApplication::exit();
+}
 )CPP";
     }
 
@@ -1584,6 +2155,10 @@ static void sand_emit_widget_signal(QWidget *widget, const QString &signal,
             const StrValue *value = node->literal.as_str();
             return "QVariant(QString::fromUtf8(" + cpp_string(value ? value->value : "") + "))";
         }
+        case ASTNode::LIT_REGEX:
+            return "QVariant(QString::fromUtf8(" + cpp_string(node->val) + "))";
+        case ASTNode::LIT_NULL:
+            return "QVariant()";
         case ASTNode::VAR:
             return env + ".get(QString::fromUtf8(" + cpp_string(node->val) + "))";
         case ASTNode::ARRAY_LIT:
@@ -1702,6 +2277,11 @@ static void sand_emit_widget_signal(QWidget *widget, const QString &signal,
             if (node->val == "-" || node->val == "*" || node->val == "/")
                 return "sand_compound(" + left + ", QString::fromUtf8(" +
                        cpp_string(node->val) + "), " + right + ")";
+            if (node->val == "^")
+                return "sand_decimal(sand_power_decimal(sand_numeric_value(" + left +
+                       "), sand_numeric_value(" + right + ")))";
+            if (node->val == "->")
+                return "sand_regex_match(" + left + ", " + right + ")";
             break;
         }
         case ASTNode::LAMBDA_EXPR:
@@ -1906,21 +2486,7 @@ static void sand_emit_widget_signal(QWidget *widget, const QString &signal,
                 emitWidget(out, node, env, indent, topLevel);
                 break;
             case ASTNode::WIDGET_PROP:
-                if (node->val == "Ident")
-                {
-                    if (node->children.empty() || node->children[0]->kind != ASTNode::VAR)
-                        unsupported(node, "widget Ident must name a bare identifier");
-                    out << pad << env << ".setGlobal(QString::fromUtf8("
-                        << cpp_string(node->children[0]->val)
-                        << "), QVariant::fromValue(SandWidgetRef{sand_current_widget("
-                        << env << ")}));\n";
-                }
-                else
-                {
-                    out << pad << "sand_set_widget_property(sand_current_widget(" << env
-                        << "), QString::fromUtf8(" << cpp_string(node->val) << "), "
-                        << expression(node->children[0].get(), env) << ");\n";
-                }
+                emitWidgetProperty(out, node, "sand_current_widget(" + env + ")", env, indent);
                 break;
             case ASTNode::WIDGET_CLASS_DEF:
                 break;
@@ -2147,9 +2713,10 @@ static void sand_emit_widget_signal(QWidget *widget, const QString &signal,
                 << "), QVariant::fromValue(SandWidgetRef{" << widget << "}));\n";
             return;
         }
-        out << pad << "sand_set_widget_property(" << widget << ", QString::fromUtf8("
-            << cpp_string(property->val) << "), "
-            << expression(property->children[0].get(), env) << ");\n";
+        out << pad << "sand_bind_widget_property(" << widget << ", QString::fromUtf8("
+            << cpp_string(property->val) << "), [sand_property_env = " << env
+            << "]() mutable { return "
+            << expression(property->children[0].get(), "sand_property_env") << "; });\n";
     }
 
     void emitExportedWidget(std::ostringstream &out, ASTNode *node, const std::string &parent,
